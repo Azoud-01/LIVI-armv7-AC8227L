@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms: see NOTICE
 
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 use std::sync::{Arc, LazyLock};
 
@@ -13,6 +14,34 @@ use crate::devices::resolve;
 
 const UNSPECIFIED: i32 = 0;
 const TIMEOUT_NS: i64 = 1_000_000_000;
+
+// AAudioStreamBuilder_setUsage and _setContentType only exist from Android 9 (API 28).
+// Importing them directly stops liblivi.so from loading on Android 8.x, so they are
+// looked up at run time and skipped where the system does not have them.
+unsafe extern "C" {
+    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+type SetAttribute = unsafe extern "C" fn(*mut ffi::AAudioStreamBuilder, i32);
+
+/// # Safety
+/// `builder` must be a live stream builder and `name` an AAudio function of type `SetAttribute`.
+unsafe fn set_if_present(name: &CStr, builder: *mut ffi::AAudioStreamBuilder, value: i32) {
+    // 1 is RTLD_LAZY on both 32-bit and 64-bit bionic.
+    // SAFETY: both strings are NUL terminated, and a found symbol has the SetAttribute type.
+    unsafe {
+        let library = dlopen(c"libaaudio.so".as_ptr(), 1);
+        if library.is_null() {
+            return;
+        }
+        let symbol = dlsym(library, name.as_ptr());
+        if !symbol.is_null() {
+            let set = std::mem::transmute::<*mut c_void, SetAttribute>(symbol);
+            set(builder, value);
+        }
+    }
+}
 
 pub(crate) static CAT: LazyLock<gst::DebugCategory> = LazyLock::new(|| {
     gst::DebugCategory::new("aaudio", gst::DebugColorFlags::empty(), Some("AAudio"))
@@ -132,8 +161,13 @@ impl Stream {
                 ffi::AAUDIO_SHARING_MODE_SHARED as i32,
             );
             if sink {
-                ffi::AAudioStreamBuilder_setUsage(builder.0, ffi::AAUDIO_USAGE_MEDIA as i32);
-                ffi::AAudioStreamBuilder_setContentType(
+                set_if_present(
+                    c"AAudioStreamBuilder_setUsage",
+                    builder.0,
+                    ffi::AAUDIO_USAGE_MEDIA as i32,
+                );
+                set_if_present(
+                    c"AAudioStreamBuilder_setContentType",
                     builder.0,
                     ffi::AAUDIO_CONTENT_TYPE_MUSIC as i32,
                 );
