@@ -25,15 +25,23 @@ fn device(env: &mut Env, info: &JObject) -> jni::errors::Result<Device> {
     let sink = env
         .call_method(info, jni_str!("isSink"), jni_sig!("()Z"), &[])?
         .z()?;
-    let address = env
-        .call_method(
-            info,
-            jni_str!("getAddress"),
-            jni_sig!("()Ljava/lang/String;"),
-            &[],
-        )?
-        .l()?;
-    let address = text(env, address)?;
+    // AudioDeviceInfo.getAddress() only exists from Android 9 (API 28). Older systems throw,
+    // so clear the Java exception and carry on without an address.
+    let address = match env.call_method(
+        info,
+        jni_str!("getAddress"),
+        jni_sig!("()Ljava/lang/String;"),
+        &[],
+    ) {
+        Ok(value) => {
+            let value = value.l()?;
+            text(env, value)?
+        }
+        Err(_) => {
+            env.exception_clear();
+            String::new()
+        }
+    };
     let product = env
         .call_method(
             info,
