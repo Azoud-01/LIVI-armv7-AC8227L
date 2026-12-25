@@ -68,7 +68,6 @@ public class LiviVpn extends VpnService {
                     .setMtu(mtu)
                     .allowFamily(OsConstants.AF_INET)
                     .allowFamily(OsConstants.AF_INET6)
-                    .setMetered(false)
                     .establish();
             if (tun == null) {
                 Log.w(TAG, "[vpn] the system did not open the interface");
