@@ -99,6 +99,61 @@ pub fn find_iphones() -> Vec<PhoneInfo> {
         .collect()
 }
 
+/// `struct usbdevfs_ioctl` from `linux/usbdevice_fs.h`.
+#[repr(C)]
+struct UsbfsIoctl {
+    interface: libc::c_int,
+    code: libc::c_int,
+    data: *mut libc::c_void,
+}
+
+/// The descriptors this process already holds on Apple devices under `/dev/bus/usb`.
+fn apple_usbfs_fds() -> Vec<libc::c_int> {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| std::fs::read_link(e.path()).is_ok_and(|p| p.starts_with("/dev/bus/usb")))
+        .filter_map(|e| e.file_name().to_str()?.parse::<libc::c_int>().ok())
+        .filter(|&fd| {
+            let mut descriptor = [0u8; 18];
+            // SAFETY: the buffer is 18 bytes long and pread leaves the file offset alone.
+            let read = unsafe { libc::pread(fd, descriptor.as_mut_ptr().cast(), 18, 0) };
+            read == 18 && u16::from_le_bytes([descriptor[8], descriptor[9]]) == APPLE_VID
+        })
+        .collect()
+}
+
+/// nusb compiles its detach call out on Android, and its claim-with-detach hands the driver back
+/// when dropped, so usbfs is asked directly to disconnect whatever holds each interface.
+fn release_kernel_drivers(device: &Device) {
+    // _IO('U', 22)
+    const USBDEVFS_DISCONNECT: libc::c_int = 0x5516;
+    // _IOWR('U', 18, struct usbdevfs_ioctl), whose size differs between 32 and 64 bit.
+    const USBDEVFS_IOCTL: u32 = 0xC000_5512 | ((size_of::<UsbfsIoctl>() as u32) << 16);
+
+    let Ok(config) = device.active_configuration() else {
+        return;
+    };
+    let interfaces: Vec<u8> = config.interfaces().map(|i| i.interface_number()).collect();
+    for fd in apple_usbfs_fds() {
+        for &number in &interfaces {
+            let mut request = UsbfsIoctl {
+                interface: number.into(),
+                code: USBDEVFS_DISCONNECT,
+                data: std::ptr::null_mut(),
+            };
+            // SAFETY: fd is an open usbfs descriptor and request outlives the call.
+            let result =
+                unsafe { libc::ioctl(fd, USBDEVFS_IOCTL as libc::Ioctl, &raw mut request) };
+            if result >= 0 {
+                eprintln!("[usbmux] released the kernel driver of interface {number}");
+            }
+        }
+    }
+}
+
 pub fn ensure_carplay_config(serial: &str) -> Result<PhoneInfo, Error> {
     let device = open(serial)?;
     if device.device_descriptor().num_configurations() < CP_CONFIG {
@@ -110,6 +165,9 @@ pub fn ensure_carplay_config(serial: &str) -> Result<PhoneInfo, Error> {
     }
     let device = open(serial)?;
     if info(serial.to_string(), &device).config_value != Some(CP_CONFIG) {
+        // The kernel's USB audio and HID drivers hold the iPod interfaces of an iPhone, and the
+        // kernel refuses to change the configuration while they do.
+        release_kernel_drivers(&device);
         device
             .set_configuration(CP_CONFIG)
             .wait()
@@ -119,10 +177,11 @@ pub fn ensure_carplay_config(serial: &str) -> Result<PhoneInfo, Error> {
 }
 
 pub fn restore_default_config(serial: &str) {
-    if let Ok(device) = open(serial)
-        && let Err(e) = device.set_configuration(DEFAULT_CONFIG).wait()
-    {
-        eprintln!("[usbmux] set config {DEFAULT_CONFIG}: {e}");
+    if let Ok(device) = open(serial) {
+        release_kernel_drivers(&device);
+        if let Err(e) = device.set_configuration(DEFAULT_CONFIG).wait() {
+            eprintln!("[usbmux] set config {DEFAULT_CONFIG}: {e}");
+        }
     }
 }
 
