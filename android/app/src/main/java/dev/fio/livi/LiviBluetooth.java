@@ -7,6 +7,7 @@ package dev.fio.livi;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.BluetoothServerSocket;
@@ -107,9 +108,7 @@ final class LiviBluetooth {
                 serve(adapter.listenUsingRfcommWithServiceRecord("AndroidAuto", ANDROID_AUTO), AA_LINK);
             }
             if (adapter.getScanMode() != BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE) {
-                activity.runOnUiThread(() -> activity.startActivity(
-                        new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
-                                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_S)));
+                discoverable(activity, adapter);
             }
             listening = true;
             return true;
@@ -176,11 +175,15 @@ final class LiviBluetooth {
         try {
             String setting = Settings.Secure.getString(context.getContentResolver(), "bluetooth_address");
             Log.i(TAG, "[bt] the settings report " + setting);
-            return setting == null ? "" : setting;
+            if (setting != null) {
+                return setting;
+            }
         } catch (SecurityException e) {
             Log.w(TAG, "[bt] the settings keep the address: " + e);
-            return "";
         }
+        // Android keeps the address from apps. With root it can be handed over once:
+        //   adb shell setprop persist.sys.livi.btmac AA:BB:CC:DD:EE:FF
+        return property("persist.sys.livi.btmac");
     }
 
     private static boolean offersHandsFree(BluetoothAdapter adapter) {
@@ -212,8 +215,56 @@ final class LiviBluetooth {
         if (adapter.isEnabled()) {
             return true;
         }
-        activity.runOnUiThread(() -> activity.startActivity(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)));
+        // Some head units ship without the system's "turn on Bluetooth?" dialog. Starting it then
+        // throws on the UI thread and closes LIVI, so switch Bluetooth on directly instead.
+        activity.runOnUiThread(() -> {
+            if (!opened(activity, new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))) {
+                try {
+                    adapter.enable();
+                } catch (SecurityException e) {
+                    Log.w(TAG, "[bt] could not switch Bluetooth on: " + e);
+                }
+            }
+        });
         return LiviVpn.awaited(adapter::isEnabled);
+    }
+
+    private static void discoverable(Activity activity, BluetoothAdapter adapter) {
+        Intent request = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE)
+                .putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, DISCOVERABLE_S);
+        activity.runOnUiThread(() -> {
+            if (opened(activity, request)) {
+                return;
+            }
+            try {
+                // Hidden but present on these older systems.
+                BluetoothAdapter.class.getMethod("setScanMode", int.class, int.class)
+                        .invoke(adapter, BluetoothAdapter.SCAN_MODE_CONNECTABLE_DISCOVERABLE, DISCOVERABLE_S);
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                Log.w(TAG, "[bt] could not make the unit discoverable: " + e);
+            }
+        });
+    }
+
+    private static boolean opened(Activity activity, Intent intent) {
+        try {
+            activity.startActivity(intent);
+            return true;
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Log.w(TAG, "[bt] this system has no screen for " + intent.getAction() + ": " + e);
+            return false;
+        }
+    }
+
+    private static String property(String key) {
+        try {
+            Object value = Class.forName("android.os.SystemProperties")
+                    .getMethod("get", String.class)
+                    .invoke(null, key);
+            return value instanceof String ? (String) value : "";
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            return "";
+        }
     }
 
     private static String link(String peer, int kind) {
