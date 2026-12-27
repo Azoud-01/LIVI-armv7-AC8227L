@@ -11,6 +11,7 @@ use std::time::Instant;
 use crate::*;
 
 const I2C_SLAVE: libc::c_ulong = 0x0703;
+const CERT_PAGE: usize = 128;
 
 const GPIO_CHIP: &str = "/dev/gpiochip0";
 const GPIO_V2_LINE_FLAG_OUTPUT: u64 = 1 << 3;
@@ -248,7 +249,16 @@ impl AuthCoprocessor for I2cCoprocessor {
 
     fn read_certificate(&mut self) -> Result<Vec<u8>, MfiError> {
         let size = self.read_len(REG_CERT_LENGTH)?;
-        self.read_reg(REG_CERT_DATA, size)
+        // The certificate spans 128-byte registers from REG_CERT_DATA on. Reading them one by
+        // one keeps each transfer short: MediaTek I2C controllers refuse more than 255 bytes.
+        let mut certificate = Vec::with_capacity(size);
+        let mut register = REG_CERT_DATA;
+        while certificate.len() < size {
+            let length = (size - certificate.len()).min(CERT_PAGE);
+            certificate.extend(self.read_reg(register, length)?);
+            register += 1;
+        }
+        Ok(certificate)
     }
 
     fn generate_challenge_response(&mut self, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
