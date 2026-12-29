@@ -735,8 +735,32 @@ fn media_codecs(codec: VideoCodec) -> Vec<String> {
     .into_iter()
     .filter(|f| f.name().starts_with("amcviddec") && f.can_sink_any_caps(&caps))
     .collect::<Vec<_>>();
-    decoders.sort_by_key(|f| std::cmp::Reverse(f.rank()));
+    // The SoC's own decoders come first, Google's CPU ones after them, whatever their ranks.
+    // `setprop persist.sys.livi.swvideo 1` turns that round if a hardware decoder misbehaves.
+    let software_first = property_is_set(c"persist.sys.livi.swvideo");
+    decoders.sort_by_key(|f| {
+        let hardware = livi_video::codec::is_hw_decoder(&f.name());
+        (hardware == software_first, std::cmp::Reverse(f.rank()))
+    });
     decoders.into_iter().map(|f| f.name().to_string()).collect()
+}
+
+/// Whether an Android system property is "1", for switches set with `adb shell setprop`.
+#[cfg(target_os = "android")]
+fn property_is_set(name: &std::ffi::CStr) -> bool {
+    use std::ffi::{CStr, c_char, c_int};
+
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    // PROP_VALUE_MAX bytes, the most bionic writes, terminator included.
+    let mut value: [c_char; 92] = [0; 92];
+    // SAFETY: name is NUL terminated, value is PROP_VALUE_MAX long and stays NUL terminated.
+    unsafe {
+        __system_property_get(name.as_ptr(), value.as_mut_ptr());
+        CStr::from_ptr(value.as_ptr()).to_bytes() == b"1"
+    }
 }
 
 fn candidates(codec: VideoCodec, sw_only: bool) -> Vec<String> {
@@ -798,6 +822,12 @@ pub fn plays_urls() -> bool {
 }
 
 pub fn probe(codec: VideoCodec) -> (bool, bool) {
+    // Older head units have their proven hardware path in H.264, so H.265 is only offered to
+    // the phone after `setprop persist.sys.livi.hevc 1`.
+    #[cfg(target_os = "android")]
+    if codec == VideoCodec::H265 && !property_is_set(c"persist.sys.livi.hevc") {
+        return (false, false);
+    }
     ensure_init();
     let exists = |name: &str| gst::ElementFactory::find(name).is_some();
 
