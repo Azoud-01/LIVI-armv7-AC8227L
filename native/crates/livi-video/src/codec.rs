@@ -43,6 +43,10 @@ pub fn is_hw_decoder(name: &str) -> bool {
     if name.starts_with("avdec_") {
         return false;
     }
+    // Android's Google decoders (OMX.google.*, c2.android.*) run on the CPU.
+    if name.contains("omxgoogle") || name.contains("c2android") {
+        return false;
+    }
     !matches!(name, "vp9dec" | "vp8dec" | "dav1ddec" | "openh264dec")
 }
 
