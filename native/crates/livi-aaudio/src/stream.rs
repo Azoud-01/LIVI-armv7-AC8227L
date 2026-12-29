@@ -4,6 +4,7 @@
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use gstreamer as gst;
@@ -68,6 +69,7 @@ impl From<Failure> for gst::LoggableError {
 }
 
 pub(crate) struct Stream {
+    xruns: AtomicI32,
     inner: *mut ffi::AAudioStream,
     direction: Direction,
     bpf: usize,
@@ -181,7 +183,17 @@ impl Stream {
             inner,
             direction,
             bpf: info.bpf() as usize,
+            xruns: AtomicI32::new(0),
         };
+        // SAFETY: inner is the stream openStream just returned.
+        unsafe {
+            eprintln!(
+                "[aaudio] {direction:?} burst {} buffer {} of {} frames",
+                ffi::AAudioStream_getFramesPerBurst(inner),
+                ffi::AAudioStream_getBufferSizeInFrames(inner),
+                ffi::AAudioStream_getBufferCapacityInFrames(inner),
+            );
+        }
         // SAFETY: inner is the stream openStream just returned.
         checked("start", unsafe { ffi::AAudioStream_requestStart(inner) })?;
         // SAFETY: inner is an open stream.
@@ -231,6 +243,7 @@ impl Stream {
         let result = unsafe {
             ffi::AAudioStream_write(self.inner, data.as_ptr().cast(), frames, TIMEOUT_NS)
         };
+        self.report_xruns();
         self.done("write", result)
     }
 
@@ -242,6 +255,17 @@ impl Stream {
             ffi::AAudioStream_read(self.inner, data.as_mut_ptr().cast(), frames, TIMEOUT_NS)
         };
         self.done("read", result)
+    }
+
+    /// Says when the device ran dry, which is heard as crackle or stutter.
+    fn report_xruns(&self) {
+        // SAFETY: inner is an open stream for the life of self.
+        let count = unsafe { ffi::AAudioStream_getXRunCount(self.inner) };
+        let told = self.xruns.load(Ordering::Relaxed);
+        if count > told && (told == 0 || count - told >= 10) {
+            self.xruns.store(count, Ordering::Relaxed);
+            eprintln!("[aaudio] underruns so far: {count}");
+        }
     }
 
     pub(crate) fn queued(&self) -> u32 {
